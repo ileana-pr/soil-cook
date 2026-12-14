@@ -57,6 +57,16 @@ body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-a
 .top h1 { font-family: var(--font-display); font-weight: 750; font-size: clamp(1.5rem, 4vw, 2.1rem); margin: 0; line-height: 1.05; letter-spacing: -0.01em; text-wrap: balance; }
 .top .sub { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; margin-top: 4px; font-size: 13px; opacity: .85; }
 .status { font-family: var(--font-data); font-size: 12px; }
+.acct { font-size: 13px; }
+.acct .who { overflow-wrap: anywhere; }
+.acct button { border: 0; background: none; padding: 0; color: inherit; text-decoration: underline; cursor: pointer; font-size: 13px; }
+.signin { margin-top: 12px; padding: 14px; border-radius: 10px; background: var(--surface); color: var(--fg); display: grid; gap: 10px; max-width: 440px; }
+.signin form { display: grid; gap: 8px; }
+.signin .row { display: flex; gap: 8px; }
+.signin .row .in { flex: 1; }
+.signin .btn.link { justify-self: start; }
+.signin .msg { font-size: 13px; color: var(--muted); }
+.signin .msg.bad { color: var(--bad); }
 nav.tabs { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; background: var(--head); border-bottom: 1px solid var(--line); }
 .tabrow { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
 .tabrow a { color: var(--head-fg); opacity: .75; text-decoration: none; padding: 12px 14px 10px; white-space: nowrap; border-bottom: 3px solid transparent; font-weight: 700; font-size: 14px; }
@@ -158,7 +168,19 @@ ol.steps, ul.tips { margin: 0; padding-left: 1.3em; display: grid; gap: 6px; max
 <div class="top gutter">
   <div class="inner">
     <h1>Soil Cook</h1>
-    <div class="sub"><span>Organic soil batch planner · prices checked Oct 23–24, 2026</span><span class="status" id="status">Loading your saved numbers…</span></div>
+    <div class="sub"><span>Organic soil batch planner · prices checked Oct 23–24, 2026</span><span class="status" id="status">Loading your saved numbers…</span><span class="acct" id="acct" hidden></span></div>
+    <div class="signin" id="signin" hidden>
+      <form id="signin-email">
+        <label class="field" for="signin-addr"><span>Sign in to save your numbers to your account</span></label>
+        <div class="row"><input class="in" id="signin-addr" type="email" autocomplete="email" inputmode="email" placeholder="you@example.com" required><button class="btn" type="submit">Email me a code</button></div>
+      </form>
+      <form id="signin-code" hidden>
+        <label class="field" for="signin-otp"><span>Enter the code from the email, or tap the link in it</span></label>
+        <div class="row"><input class="in" id="signin-otp" type="text" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6,10}" placeholder="123456" required><button class="btn" type="submit">Sign in</button></div>
+        <button class="btn link" type="button" id="signin-back">Use a different email</button>
+      </form>
+      <p class="msg" id="signin-msg" role="status" aria-live="polite"></p>
+    </div>
   </div>
 </div>
 <nav class="tabs gutter" aria-label="Sections">
@@ -751,6 +773,129 @@ function shopCsv() {
 window.addEventListener("hashchange", route);
 route();
 
+/* ---------- accounts (Supabase) ---------- */
+// From Supabase: Project Settings → API (or Connect). The publishable / anon key is made to be public:
+// row level security in supabase/schema.sql keeps each tester's rows private. Leave both empty to turn accounts off.
+const SUPABASE_URL = "";
+const SUPABASE_KEY = "";
+let sb = null, user = null;
+async function loadSupabase() {
+  if (!SUPABASE_URL || !SUPABASE_KEY) return null;
+  const { createClient } = await import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm");
+  return createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { flowType: "pkce", persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
+}
+function cloudDb() {
+  return {
+    doc(path) {
+      const key = path.split("/")[1];
+      return {
+        async set(data) {
+          const { error } = await sb.from("user_data").upsert({ user_id: user.id, key, value: data, updated_at: new Date().toISOString() }, { onConflict: "user_id,key" });
+          if (error) throw error;
+        },
+      };
+    },
+  };
+}
+// switch to the signed-in account's saved numbers. If the account has none yet,
+// whatever is on screen now (this device's notes) becomes the account's first save.
+async function startCloud() {
+  const { data, error } = await sb.from("user_data").select("key, value");
+  if (error) throw error;
+  if (data.length) {
+    S = JSON.parse(JSON.stringify(DEF));
+    data.forEach((r) => { if (KEYS.includes(r.key)) S[r.key] = merge(r.key, r.value); });
+    db = cloudDb();
+    setStatus("Saved to your account");
+  } else {
+    db = cloudDb();
+    const moved = KEYS.filter((k) => JSON.stringify(S[k]) !== JSON.stringify(DEF[k]));
+    moved.forEach(queueSave);
+    setStatus(moved.length ? "Moved this device's notes into your account" : "Saving to your account");
+  }
+  lastTab = null; render();
+}
+function renderAcct() {
+  const el = $("#acct");
+  if (!sb) { el.hidden = true; return; }
+  el.hidden = false;
+  el.innerHTML = user
+    ? `<span class="who">${esc(user.email || "Signed in")}</span> · <button type="button" data-acct="out">Sign out</button>`
+    : `<button type="button" data-acct="in">Sign in to save to your account</button>`;
+}
+function signinMsg(m, bad = false) { const el = $("#signin-msg"); el.textContent = m; el.classList.toggle("bad", bad); }
+function authError(e) {
+  const m = String(e?.message || e || "");
+  if (/signups? not allowed/i.test(m)) return "That email isn't on the tester list yet. Ask for an invite.";
+  if (/rate limit|too many|security purposes/i.test(m)) return "Too many emails just now. Wait a minute and try again.";
+  if (/expired|invalid/i.test(m)) return "That code didn't work or has expired. Check it, or send a new one.";
+  return m || "Couldn't reach the sign-in service. Check your connection.";
+}
+let signinAddr = "";
+$("#acct").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-acct]"); if (!b) return;
+  if (b.dataset.acct === "in") {
+    const p = $("#signin"); p.hidden = !p.hidden;
+    if (!p.hidden) $(signinAddr ? "#signin-otp" : "#signin-addr").focus();
+    return;
+  }
+  setStatus("Signing out…");
+  await Promise.all(Object.keys(timers).map((k) => { clearTimeout(timers[k]); return flush(k); }));
+  try { await sb.auth.signOut(); } catch { /* signed out on this device anyway */ }
+  location.reload();
+});
+$("#signin-email").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const email = $("#signin-addr").value.trim(); if (!email) return;
+  signinMsg("Sending…");
+  const { error } = await sb.auth.signInWithOtp({ email, options: { emailRedirectTo: location.origin + location.pathname } });
+  if (error) { signinMsg(authError(error), true); return; }
+  signinAddr = email;
+  $("#signin-email").hidden = true; $("#signin-code").hidden = false; $("#signin-otp").value = ""; $("#signin-otp").focus();
+  signinMsg(`Sent to ${email}. It can take a minute; check spam too.`);
+});
+$("#signin-code").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const token = $("#signin-otp").value.replace(/\s/g, ""); if (!token) return;
+  signinMsg("Checking…");
+  const { error } = await sb.auth.verifyOtp({ email: signinAddr, token, type: "email" });
+  if (error) signinMsg(authError(error), true);
+  // success is handled by onAuthStateChange
+});
+$("#signin-back").addEventListener("click", () => {
+  signinAddr = ""; $("#signin-code").hidden = true; $("#signin-email").hidden = false; signinMsg(""); $("#signin-addr").focus();
+});
+async function initAccounts() {
+  try { sb = await loadSupabase(); } catch { sb = null; }
+  if (!sb) return false;
+  const q = new URLSearchParams(location.search);
+  const linkError = q.get("error_description");
+  let session = null;
+  try { ({ data: { session } } = await sb.auth.getSession()); } catch { /* bad or used link */ }
+  if (q.has("code") || q.has("error") || q.has("error_description")) {
+    ["code", "error", "error_code", "error_description"].forEach((k) => q.delete(k));
+    history.replaceState(null, "", location.pathname + (q.toString() ? "?" + q : "") + location.hash);
+  }
+  user = session?.user || null;
+  sb.auth.onAuthStateChange((event, s) => {
+    const next = s?.user || null;
+    if (event === "SIGNED_IN" && next && !user) {
+      user = next; renderAcct();
+      $("#signin").hidden = true; signinAddr = "";
+      // don't call supabase from inside this callback; wait a tick
+      setTimeout(() => startCloud().then(() => toast("Signed in")).catch(() => setStatus("Signed in, but couldn't load your saved numbers. Reload to try again.")), 0);
+    } else if (event === "SIGNED_OUT" && user) {
+      location.reload();
+    }
+  });
+  renderAcct();
+  if (!user && linkError) {
+    $("#signin").hidden = false;
+    signinMsg("That sign-in link didn't work (" + linkError + "). Send a new code and type it in here.", true);
+  }
+  return !!user;
+}
+
 function loadLocal() {
   KEYS.forEach((k) => { try { const v = localStorage.getItem("soil-guide:" + k); if (v) S[k] = merge(k, JSON.parse(v)); } catch { /* unavailable */ } });
 }
@@ -758,6 +903,18 @@ function loadLocal() {
   const [d, dl] = await Promise.all(["db", "downloads"].map((n) => (window.claude?.use ? window.claude.use(n) : Promise.resolve(null))));
   downloads = dl;
   if (!d) {
+    if (await initAccounts()) {
+      try {
+        loadLocal(); // only used if the account has nothing saved yet
+        await startCloud();
+        return;
+      } catch {
+        db = null; // edits go to this device until a reload reaches the account again
+        setStatus("Couldn't reach your account. Saving on this device for now.");
+        lastTab = null; render();
+        return;
+      }
+    }
     try {
       const res = await fetch("/api/state");
       if (!res.ok) throw new Error("no database");

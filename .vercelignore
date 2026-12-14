@@ -1,3 +1,4 @@
 docs/
 db/
 server.py
+supabase/
